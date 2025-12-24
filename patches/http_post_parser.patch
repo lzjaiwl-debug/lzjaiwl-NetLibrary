@@ -1,0 +1,334 @@
+*** Begin Patch
+*** Update File: NetLibrary/inc/HttpPostParser.hpp
+@@
+-#pragma once
+-#include <string>
+-#include <vector>
+-#include <unordered_map>
+-#include <memory>
+-#include <algorithm>
+-#include <sstream>
+-#include <cctype>
+-#include <stdexcept>
+-
+-namespace NetLib {
+-
+-// Parsed part for multipart/form-data
+-struct MultipartPart {
+-    std::unordered_map<std::string, std::string> headers;
+-    std::string name;          // Content-Disposition name
+-    std::string filename;      // optional
+-    std::string content_type;  // optional
+-    std::vector<char> data;
+-};
+-
+-// Parsed HTTP request (only fields useful for POST handling)
+-struct HttpRequest {
+-    std::string method;
+-    std::string uri;
+-    std::string version;
+-    std::unordered_map<std::string, std::string> headers;
+-    std::string body; // raw body
+-
+-    // convenience parsed forms
+-    std::unordered_map<std::string, std::string> form; // for application/x-www-form-urlencoded
+-    std::vector<MultipartPart> files;                  // for multipart/form-data
+-
+-    bool IsContentType(const char* s) const {
+-        auto it = headers.find("content-type");
+-        if (it == headers.end()) return false;
+-        std::string v = it->second;
+-        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c){ return std::tolower(c); });
+-        return v.find(s) != std::string::npos;
+-    }
+-};
+-
+-// Streaming HTTP POST parser
+-class HttpPostParser {
+-public:
+-    HttpPostParser() : headers_parsed(false), content_length(0), chunked(false) {}
+-
+-    // Append raw bytes received from socket
+-    void Append(const char* data, size_t len) {
+-        buffer.append(data, len);
+-        if (!headers_parsed) TryParseHeaders();
+-        if (headers_parsed) TryParseBody();
+-    }
+-
+-    // Returns true if a full request has been parsed and is ready to consume
+-    bool IsComplete() const { return ready; }
+-
+-    // Consume parsed request. Returns nullptr if none ready.
+-    std::unique_ptr<HttpRequest> ConsumeRequest() {
+-        if (!ready) return nullptr;
+-        ready = false;
+-        auto r = std::move(request);
+-        request.reset();
+-        // remove consumed data from buffer (we keep tail if extra pipelined data exists)
+-        buffer.erase(0, buffer_pos);
+-        buffer_pos = 0;
+-        // reset parser state for next request
+-        headers_parsed = false;
+-        content_length = 0;
+-        chunked = false;
+-        return r;
+-    }
+-
+-private:
+-    std::string buffer;
+-    size_t buffer_pos = 0; // how many bytes consumed for current request
+-    bool headers_parsed;
+-    size_t content_length;
+-    bool chunked;
+-    bool ready = false;
+-    std::unique_ptr<HttpRequest> request;
+-
+-    static inline std::string toLowerTrim(const std::string& s) {
+-        std::string r = s;
+-        // trim
+-        auto l = r.find_first_not_of(" \t\r\n");
+-        auto e = r.find_last_not_of(" \t\r\n");
+-        if (l==std::string::npos) return "";
+-        r = r.substr(l, e-l+1);
+-        std::transform(r.begin(), r.end(), r.begin(), [](unsigned char c){ return std::tolower(c); });
+-        return r;
+-    }
+-
+-    static inline std::string trim(const std::string& s) {
+-        auto l = s.find_first_not_of(" \t\r\n");
+-        auto e = s.find_last_not_of(" \t\r\n");
+-        if (l==std::string::npos) return "";
+-        return s.substr(l, e-l+1);
+-    }
+-
+-    void TryParseHeaders() {
+-        // find header/body separator
+-        auto pos = buffer.find("\r\n\r\n");
+-        if (pos == std::string::npos) return;
+-        std::string header_block = buffer.substr(0, pos + 2); // keep last CRLF for easier processing
+-        std::istringstream hs(header_block);
+-        std::string line;
+-        if (!std::getline(hs, line)) return;
+-        if (!line.empty() && line.back() == '\r') line.pop_back();
+-        // parse start line
+-        std::istringstream start(line);
+-        request = std::make_unique<HttpRequest>();
+-        start >> request->method >> request->uri >> request->version;
+-        // parse headers
+-        while (std::getline(hs, line)) {
+-            if (!line.empty() && line.back() == '\r') line.pop_back();
+-            if (line.empty()) break;
+-            auto colon = line.find(':');
+-            if (colon == std::string::npos) continue;
+-            std::string name = toLowerTrim(line.substr(0, colon));
+-            std::string value = trim(line.substr(colon + 1));
+-            request->headers[name] = value;
+-        }
+-        headers_parsed = true;
+-        buffer_pos = pos + 4; // body starts after CRLFCRLF
+-        // determine body handling
+-        auto it = request->headers.find("content-length");
+-        if (it != request->headers.end()) {
+-            content_length = std::stoull(it->second);
+-            chunked = false;
+-        } else {
+-            // chunked?
+-            auto it2 = request->headers.find("transfer-encoding");
+-            if (it2 != request->headers.end()) {
+-                std::string v = toLowerTrim(it2->second);
+-                chunked = (v.find("chunked") != std::string::npos);
+-            } else {
+-                content_length = 0; // no body
+-                chunked = false;
+-            }
+-        }
+-        // attempt parse body immediately
+-    }
+-
+-    void TryParseBody() {
+-        if (!headers_parsed) return;
+-        if (chunked) {
+-            // decode chunked data into request->body; keep tail for remaining streams
+-            size_t idx = buffer_pos;
+-            std::string decoded;
+-            while (true) {
+-                // read chunk-size line
+-                auto crlf = buffer.find("\r\n", idx);
+-                if (crlf == std::string::npos) return; // need more data
+-                std::string size_line = buffer.substr(idx, crlf - idx);
+-                // hex size may have extensions; extract until ';'
+-                auto semi = size_line.find(';');
+-                if (semi != std::string::npos) size_line = size_line.substr(0, semi);
+-                size_t chunk_size = 0;
+-                std::istringstream ss(size_line);
+-                ss >> std::hex >> chunk_size;
+-                // move to chunk data start
+-                idx = crlf + 2;
+-                if (buffer.size() < idx + chunk_size + 2) return; // wait for full chunk plus CRLF
+-                if (chunk_size > 0) decoded.append(buffer.data() + idx, chunk_size);
+-                idx += chunk_size;
+-                // expect CRLF after chunk
+-                if (buffer.substr(idx, 2) != "\r\n") return; // malformed or incomplete
+-                idx += 2;
+-                if (chunk_size == 0) {
+-                    // end of chunks; possible trailer headers ignored
+-                    request->body = std::move(decoded);
+-                    buffer_pos = idx; // consume up to end of chunks
+-                    FinalizeRequest();
+-                    return;
+-                }
+-            }
+-        } else {
+-            if (buffer.size() < buffer_pos + content_length) return;
+-            request->body.assign(buffer.data() + buffer_pos, content_length);
+-            buffer_pos += content_length;
+-            FinalizeRequest();
+-        }
+-    }
+-
+-    static inline std::string percentDecode(const std::string& s) {
+-        std::string out;
+-        out.reserve(s.size());
+-        for (size_t i = 0; i < s.size(); ++i) {
+-            if (s[i] == '%' && i + 2 < s.size()) {
+-                int hi = std::isdigit((unsigned char)s[i+1]) ? s[i+1]-'0' : (std::tolower(s[i+1]) - 'a' + 10);
+-                int lo = std::isdigit((unsigned char)s[i+2]) ? s[i+2]-'0' : (std::tolower(s[i+2]) - 'a' + 10);
+-                char c = static_cast<char>((hi<<4) | lo);
+-                out.push_back(c);
+-                i += 2;
+-            } else if (s[i] == '+') out.push_back(' ');
+-            else out.push_back(s[i]);
+-        }
+-        return out;
+-    }
+-
+-    void ParseUrlEncodedForm() {
+-        std::string body = request->body;
+-        size_t pos = 0;
+-        while (pos < body.size()) {
+-            auto amp = body.find('&', pos);
+-            std::string pair = body.substr(pos, (amp==std::string::npos ? body.size() : amp) - pos);
+-            auto eq = pair.find('=');
+-            if (eq != std::string::npos) {
+-                std::string k = percentDecode(pair.substr(0, eq));
+-                std::string v = percentDecode(pair.substr(eq+1));
+-                request->form.emplace(std::move(k), std::move(v));
+-            } else {
+-                std::string k = percentDecode(pair);
+-                request->form.emplace(std::move(k), std::string());
+-            }
+-            if (amp==std::string::npos) break;
+-            pos = amp + 1;
+-        }
+-    }
+-
+-    static inline std::string extractBoundary(const std::string& ct) {
+-        // ct like: multipart/form-data; boundary=----WebKitFormBoundary...
+-        auto i = ct.find("boundary=");
+-        if (i == std::string::npos) return {};
+-        std::string b = ct.substr(i + 9);
+-        // strip optional quotes
+-        if (!b.empty() && b.front() == '"') {
+-            if (b.size() >= 2 && b.back() == '"') b = b.substr(1, b.size()-2);
+-        }
+-        return b;
+-    }
+-
+-    void ParseMultipart() {
+-        auto it = request->headers.find("content-type");
+-        if (it == request->headers.end()) return;
+-        std::string ct = it->second;
+-        std::string boundary = extractBoundary(ct);
+-        if (boundary.empty()) return;
+-        std::string dashb = "--" + boundary;
+-        std::string closeb = dashb + "--";
+-        size_t pos = 0;
+-        // body may start with CRLF; ensure correct search
+-        while (true) {
+-            auto bpos = request->body.find(dashb, pos);
+-            if (bpos == std::string::npos) break;
+-            bpos += dashb.size();
+-            if (request->body.substr(bpos, 2) == "--") break; // final boundary
+-            // skip optional CRLF after boundary
+-            if (request->body.substr(bpos, 2) == "\r\n") bpos += 2;
+-            // parse part headers
+-            auto hdrend = request->body.find("\r\n\r\n", bpos);
+-            if (hdrend == std::string::npos) break;
+-            std::string header_block = request->body.substr(bpos, hdrend - bpos);
+-            MultipartPart part;
+-            std::istringstream hs(header_block);
+-            std::string line;
+-            while (std::getline(hs, line)) {
+-                if (!line.empty() && line.back() == '\r') line.pop_back();
+-                if (line.empty()) continue;
+-                auto col = line.find(':');
+-                if (col == std::string::npos) continue;
+-                std::string name = toLowerTrim(line.substr(0, col));
+-                std::string value = trim(line.substr(col+1));
+-                part.headers[name] = value;
+-                if (name == "content-disposition") {
+-                    // parse name and filename
+-                    // e.g.: form-data; name="field1"; filename="a.txt"
+-                    std::string s = value;
+-                    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return std::tolower(c); });
+-                    // simple parser: look for name="..." and filename="..."
+-                    auto npos = value.find("name=");
+-                    if (npos != std::string::npos) {
+-                        auto start = value.find('"', npos);
+-                        if (start != std::string::npos) {
+-                            auto end = value.find('"', start+1);
+-                            if (end != std::string::npos) part.name = value.substr(start+1, end-start-1);
+-                        }
+-                    }
+-                    auto fpos = value.find("filename=");
+-                    if (fpos != std::string::npos) {
+-                        auto start = value.find('"', fpos);
+-                        if (start != std::string::npos) {
+-                            auto end = value.find('"', start+1);
+-                            if (end != std::string::npos) part.filename = value.substr(start+1, end-start-1);
+-                        }
+-                    }
+-                } else if (name == "content-type") {
+-                    part.content_type = value;
+-                }
+-            }
+-            // data starts after hdrend+4, until next boundary
+-            size_t data_start = hdrend + 4;
+-            auto nextb = request->body.find(dashb, data_start);
+-            if (nextb == std::string::npos) break;
+-            size_t data_end = nextb;
+-            // trim trailing CRLF
+-            if (data_end >= 2 && request->body.substr(data_end-2,2) == "\r\n") data_end -= 2;
+-            part.data.assign(request->body.begin() + data_start, request->body.begin() + data_end);
+-            // store
+-            if (!part.filename.empty()) {
+-                request->files.push_back(std::move(part));
+-            } else {
+-                // treat as simple form field
+-                std::string value(part.data.begin(), part.data.end());
+-                request->form.emplace(part.name, value);
+-            }
+-            pos = nextb;
+-        }
+-    }
+-
+-    void FinalizeRequest() {
+-        // parse body according to content-type if helpful
+-        auto it = request->headers.find("content-type");
+-        if (it != request->headers.end()) {
+-            std::string ct = it->second;
+-            std::string lct = toLowerTrim(ct);
+-            if (lct.find("application/x-www-form-urlencoded") != std::string::npos) {
+-                ParseUrlEncodedForm();
+-            } else if (lct.find("multipart/form-data") != std::string::npos) {
+-                ParseMultipart();
+-            }
+-            // else: leave body raw (e.g., application/json)
+-        }
+-        ready = true;
+-    }
+-};
+-
+-} // namespace NetLib
++... (file replaced with U++ version)
+*** End Patch
